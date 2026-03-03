@@ -69,6 +69,59 @@ bool IsSessionOpen()
    return (h >= StartHour || h < EndHour);
 }
 
+bool IsNewBar()
+{
+   static datetime lastBarTime = 0;
+   datetime currentBarTime = iTime(Symbol(), PERIOD_CURRENT, 0);
+
+   if(currentBarTime == 0)
+      return false;
+
+   if(currentBarTime != lastBarTime)
+   {
+      lastBarTime = currentBarTime;
+      return true;
+   }
+
+   return false;
+}
+
+double GetMinStopDistance()
+{
+   int stopLevel = (int)MarketInfo(Symbol(), MODE_STOPLEVEL);
+   return stopLevel * Point;
+}
+
+bool BuildStops(const int type, const double stopDist, const double takeDist, double &slOut, double &tpOut)
+{
+   RefreshRates();
+
+   double minStopDistance = GetMinStopDistance();
+   double actualStopDist  = MathMax(stopDist, minStopDistance + (Point * 2));
+   double actualTakeDist  = MathMax(takeDist, minStopDistance + (Point * 2));
+
+   if(type == OP_BUY)
+   {
+      slOut = NormalizeDouble(Bid - actualStopDist, Digits);
+      tpOut = NormalizeDouble(Bid + actualTakeDist, Digits);
+      if((Bid - slOut) < minStopDistance || (tpOut - Bid) < minStopDistance)
+         return false;
+   }
+   else if(type == OP_SELL)
+   {
+      slOut = NormalizeDouble(Ask + actualStopDist, Digits);
+      tpOut = NormalizeDouble(Ask - actualTakeDist, Digits);
+      if((slOut - Ask) < minStopDistance || (Ask - tpOut) < minStopDistance)
+         return false;
+   }
+   else
+   {
+      return false;
+   }
+
+   return true;
+}
+
 double NormalizeLot(double lots)
 {
    double minLot  = MarketInfo(Symbol(), MODE_MINLOT);
@@ -112,6 +165,7 @@ double ComputeRiskLot(const double stopDistancePrice)
 
 bool SendOrder(const int type, const double lots, const double sl, const double tp)
 {
+   RefreshRates();
    double price = (type == OP_BUY) ? Ask : Bid;
    int slippage = 5;
 
@@ -158,6 +212,9 @@ void ManagePositions(const double atr)
       double breakEvenDistance = BreakEvenATRMult * atr;
       double trailDistance     = TrailATRMult * atr;
 
+      RefreshRates();
+      double minStopDistance = GetMinStopDistance();
+
       if(type == OP_BUY)
       {
          double profitDistance = Bid - openPrice;
@@ -177,6 +234,9 @@ void ManagePositions(const double atr)
          }
 
          newSL = NormalizeDouble(newSL, Digits);
+         if((Bid - newSL) < minStopDistance)
+            newSL = Bid - minStopDistance;
+
          if(newSL > 0 && (currentSL <= 0 || newSL > currentSL + (Point * 2)))
          {
             if(!OrderModify(OrderTicket(), openPrice, newSL, currentTP, 0, clrYellow) && PrintDebug)
@@ -202,6 +262,9 @@ void ManagePositions(const double atr)
          }
 
          newSL = NormalizeDouble(newSL, Digits);
+         if((newSL - Ask) < minStopDistance)
+            newSL = Ask + minStopDistance;
+
          if(newSL > 0 && (currentSL <= 0 || newSL < currentSL - (Point * 2)))
          {
             if(!OrderModify(OrderTicket(), openPrice, newSL, currentTP, 0, clrYellow) && PrintDebug)
@@ -260,6 +323,10 @@ void OnTick()
 
    ManagePositions(atr);
 
+   // Open new trades once per completed bar to avoid duplicated entries on fast ticks.
+   if(!IsNewBar())
+      return;
+
    int openTrades = CountOpenTradesByMagic(MagicNumber);
    if(openTrades >= MaxOpenTrades)
       return;
@@ -275,14 +342,20 @@ void OnTick()
 
    if(buySignal && !sellSignal)
    {
-      double sl = NormalizeDouble(Bid - stopDist, Digits);
-      double tp = NormalizeDouble(Bid + takeDist, Digits);
-      SendOrder(OP_BUY, lots, sl, tp);
+      double sl = 0.0;
+      double tp = 0.0;
+      if(BuildStops(OP_BUY, stopDist, takeDist, sl, tp))
+         SendOrder(OP_BUY, lots, sl, tp);
+      else if(PrintDebug)
+         Print("BUY stop/take levels invalid for current broker stop-level settings.");
    }
    else if(sellSignal && !buySignal)
    {
-      double sl = NormalizeDouble(Ask + stopDist, Digits);
-      double tp = NormalizeDouble(Ask - takeDist, Digits);
-      SendOrder(OP_SELL, lots, sl, tp);
+      double sl = 0.0;
+      double tp = 0.0;
+      if(BuildStops(OP_SELL, stopDist, takeDist, sl, tp))
+         SendOrder(OP_SELL, lots, sl, tp);
+      else if(PrintDebug)
+         Print("SELL stop/take levels invalid for current broker stop-level settings.");
    }
 }
